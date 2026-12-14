@@ -1,0 +1,123 @@
+#!/bin/bash
+#
+# sendmail-gcloud - FreePBX / Asterisk voicemail transcription via Google Cloud Speech-to-Text
+#
+# Asterisk pipes the voicemail e-mail into this script (instead of /usr/sbin/sendmail).
+# The script extracts the WAV attachment, transcribes it with Google Cloud,
+# adds the transcript to the message body, converts the attachment to MP3
+# and hands the new e-mail to the real sendmail.
+#
+# Based on work by N. Bernaerts, jrklein, lgaetz and tony722 - see README.md.
+
+# ============================== CONFIGURATION ==============================
+
+# Language of the voicemail recordings (BCP-47), e.g. he-IL, en-US, fr-FR
+LANGUAGE_CODE="he-IL"
+
+# Max seconds of audio to transcribe (synchronous API limit is 60)
+MAX_SECONDS=59
+
+# gcloud configuration directory of the asterisk user
+export CLOUDSDK_CONFIG="/home/asterisk/.config/gcloud"
+
+# Optional: authenticate with a service account instead of "gcloud auth login".
+# Fill in YOUR service-account e-mail and key path, then uncomment.
+#SERVICE_ACCOUNT_EMAIL="YOUR_SERVICE_ACCOUNT_EMAIL@YOUR_PROJECT_ID.iam.gserviceaccount.com"
+#SERVICE_ACCOUNT_KEY="/home/asterisk/.config/gcloud/credentials.json"
+
+# Header line placed above the transcript in the e-mail body
+TRANSCRIPT_TITLE="--- Google transcription result ---"
+NO_SPEECH_TEXT="(Google was unable to recognize any speech in audio data.)"
+
+# ===========================================================================
+
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+if [ -n "${SERVICE_ACCOUNT_EMAIL:-}" ] && [ -n "${SERVICE_ACCOUNT_KEY:-}" ]; then
+	gcloud auth activate-service-account "$SERVICE_ACCOUNT_EMAIL" --key-file="$SERVICE_ACCOUNT_KEY" >/dev/null 2>&1
+fi
+
+# create a temporary directory, always remove it on exit
+TMPDIR=$(mktemp -d)
+trap 'cd /; rm -rf "$TMPDIR"' EXIT
+cd "$TMPDIR" || exit 1
+
+# dump the stream to a temporary file
+cat >> stream.org
+
+# get the boundary
+BOUNDARY=$(grep "boundary=" stream.org | cut -d'"' -f 2)
+
+# if mail has no boundaries, assume no attachment
+if [ -z "$BOUNDARY" ]; then
+	# send the original stream
+	mv stream.org stream.new
+else
+	# cut the original stream into parts
+	# stream.part  - header before the boundary
+	# stream.part1 - header after the boundary
+	# stream.part2 - body of the message
+	# stream.part3 - attachment in base64 (WAV file)
+	# stream.part4 - footer of the message
+	awk '/'"$BOUNDARY"'/{i++}{print > "stream.part"i}' stream.org
+
+	# cut the attachment into parts
+	# stream.part3.wav.head   - header of attachment
+	# stream.part3.wav.base64 - wav file of attachment (encoded base64)
+	sed '7,$d' stream.part3 > stream.part3.wav.head
+	sed '1,6d' stream.part3 > stream.part3.wav.base64
+
+	# convert the base64 file to a wav file
+	dos2unix -o stream.part3.wav.base64
+	base64 -di stream.part3.wav.base64 > stream.part3.wav
+
+	# convert the wav file to FLAC (mono, 16 bit, 8 kHz) for the API
+	sox -G stream.part3.wav --channels=1 --bits=16 --rate=8000 stream.part3.flac trim 0 "$MAX_SECONDS"
+
+	# convert the attachment to MP3 (smaller e-mail)
+	sox stream.part3.wav stream.part3-pcm.wav
+	lame -m m -b 24 stream.part3-pcm.wav stream.part3.mp3
+	base64 stream.part3.mp3 > stream.part3.mp3.base64
+
+	# create mp3 mail part
+	sed 's/x-[wW][aA][vV]/mpeg/g' stream.part3.wav.head | sed 's/.[wW][aA][vV]/.mp3/g' > stream.part3.new
+	dos2unix -o stream.part3.new
+	unix2dos -o stream.part3.mp3.base64
+	cat stream.part3.mp3.base64 >> stream.part3.new
+
+	# transcribe
+	RESULT=$(gcloud ml speech recognize stream.part3.flac --language-code="$LANGUAGE_CODE" --enable-automatic-punctuation 2>/dev/null)
+	FILTERED=$(echo "$RESULT" | jq -r '.results[]?.alternatives[0].transcript' 2>/dev/null)
+
+	# generate first part of mail body
+	mv stream.part stream.new
+	cat stream.part1 >> stream.new
+	sed '$d' < stream.part2 >> stream.new
+
+	# transcription section
+	{
+		echo ""
+		echo "$TRANSCRIPT_TITLE"
+		if [ -z "$FILTERED" ]; then
+			echo "$NO_SPEECH_TEXT"
+		else
+			echo "$FILTERED"
+		fi
+	} >> stream.new
+
+	# end of message body
+	tail -1 stream.part2 >> stream.new
+
+	# add converted attachment
+	cat stream.part3.new >> stream.new
+
+	# append end of mail body, converting it to LF only
+	echo "" >> stream.tmp
+	echo "" >> stream.tmp
+	cat stream.part4 >> stream.tmp
+	dos2unix -o stream.tmp
+	cat stream.tmp >> stream.new
+fi
+
+# send the mail through the real sendmail
+sendmail -t < stream.new
